@@ -30,9 +30,9 @@ source = "src"                     # folder of .silica modules; *_test.silica fi
 exports = ["io", "dangerous_io"]   # the modules users may `use`; all others are internal
 
 [dependencies]
-# Other extensions this one uses. Each is installed into ./ext/<name>/ with
-# `silica install <name> -v <version>` (the CLI does not yet read this section by itself):
-# project-bees = "v0.1.0"
+# Other extensions this one uses, one `name = "version"` line each. `silica install <name>` adds
+# a line, and building this extension, or a project that installs it, installs what is listed:
+# path = "v0.3.0"
 
 [release]
 # Files and folders copied into the release zip besides the modules. SPEC.md and silica.bom are
