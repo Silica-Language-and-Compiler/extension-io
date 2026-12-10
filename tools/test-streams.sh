@@ -59,8 +59,9 @@ same "closed standard input" "EBADF: Bad file descriptor"  "$("$cat" - <&- 2>&1)
 same "closed input, a file"  "$(cat a)"                    "$("$cat" a <&-)"
 same "closed output"        "EBADF: Bad file descriptor"   "$( { "$cat" a >&-; } 2>&1)"
 
-# A reader that leaves ends the program, by SIGPIPE.
-"$cat" big 2>/dev/null | head -c 1 > /dev/null
+# A reader that leaves ends the program, by SIGPIPE. A CI runner may start its jobs with SIGPIPE
+# ignored, which programs inherit and bash cannot undo, so perl puts it back.
+perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "$cat" big 2>/dev/null | head -c 1 > /dev/null
 same "SIGPIPE"              141                            "${PIPESTATUS[0]}"
 
 # Short reads come at once: the first line is out long before the pipe ends.
