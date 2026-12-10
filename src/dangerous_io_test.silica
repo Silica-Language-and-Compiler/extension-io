@@ -1,0 +1,144 @@
+// Tests for dangerous_io and io together: a real worker. It opens /dev/null, /etc/hosts and "/",
+// which every macOS and Linux host has. What needs a pipe is in tools/test-streams.sh.
+// `silica test src` runs it; it passes when the program exits with status 2 (the status of :ok).
+//
+// The requests are sent one at a time; each one's id is its number. state is
+// (the descriptor /etc/hosts was opened as, true while every check has passed).
+module dangerous_io_test;
+
+use io;
+use dangerous_io;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- println(concat("FAIL ", name))
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn verify(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> boolean {
+    case r.id of {
+        1 -> check("open missing", not r.ok and r.op == :open and r.error_name == "ENOENT" and length_bytes(r.error_text) > 0);
+        2 -> check("open folder", r.ok and io@description(r.body).kind == :dir and io@ahead(r.body) == "");
+        3 -> check("read folder", not r.ok and r.error_name == "EISDIR");
+        4 -> {
+            d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(r.body);
+            check("open ahead", r.ok and r.value >= 3 and d.kind == :file and d.position == 0 and d.inode > 0 and d.size > 0 and not d.terminal and length_bytes(io@ahead(r.body)) == 4)
+        };
+        5 -> check("read", r.ok and r.value == 3 and length_bytes(io@text(r.body)) == 3);
+        6 -> check("describe", r.ok and io@description(r.body).position == 7);
+        7 -> check("read no bytes", not r.ok and r.error_name == "EINVAL");
+        8 -> check("read all", r.ok and r.value > 0 and r.value == length_bytes(io@text(r.body)));
+        9 -> check("read at the end", r.ok and r.value == 0 and io@text(r.body) == "");
+        10 -> check("copy at the end", r.ok and r.value == 0);
+        11 -> check("write to a file opened for reading", not r.ok and r.error_name == "EBADF");
+        12 -> check("close", r.ok);
+        13 -> check("close again", not r.ok and r.error_name == "EBADF");
+        14 -> check("copy, reading fails", not r.ok and r.value == 1 and r.error_name == "EBADF");
+        15 -> check("write nothing", r.ok and r.value == 0);
+        16 -> check("unknown op", not r.ok and r.op == :unknown and r.error_name == "EBADOP");
+        17 -> check("descriptor 0 is /dev/null", r.ok and io@description(r.body).kind == :char_device and not io@description(r.body).terminal);
+        _: int64 -> check("open with a NUL", not r.ok and r.error_name == "ENUL")
+    }
+}
+
+fn nul_path() -> string {
+    sequence proc[mem(normal), transport]
+        codes: List[int64, mem(normal)] <- [47, 0, 120];
+        s: string <- bytes_of(codes)
+    produces
+        pure s
+    end
+}
+
+// Sends request n. fd is the descriptor the last :open gave.
+fn ask(n: int64, me: actor_ref, fd: int64) -> boolean {
+    case n of {
+        1 -> io@request(:open, me, 1, 0, 0, "/no/such/file");
+        2 -> io@request(:open, me, 2, 0, 100, "/");
+        3 -> io@request(:read, me, 3, fd, 100, "");
+        4 -> io@request(:open, me, 4, 0, 4, "/etc/hosts");
+        5 -> io@request(:read, me, 5, fd, 3, "");
+        6 -> io@request(:describe, me, 6, fd, 0, "");
+        7 -> io@request(:read, me, 7, fd, 0, "");
+        8 -> io@request(:read, me, 8, fd, 1048576, "");
+        9 -> io@request(:read, me, 9, fd, 100, "");
+        10 -> io@request(:copy, me, 10, fd, 1, "");
+        11 -> io@request(:write, me, 11, fd, 0, "x");
+        12 -> io@request(:close, me, 12, fd, 0, "");
+        13 -> io@request(:close, me, 13, fd, 0, "");
+        14 -> io@request(:copy, me, 14, fd, 1, "");
+        15 -> io@request(:write, me, 15, 1, 0, "");
+        16 -> io@request(:nonsense, me, 16, 0, 0, "");
+        17 -> io@request(:describe, me, 17, 0, 0, "");
+        _: int64 -> io@request(:open, me, n, 0, 0, nul_path())
+    }
+}
+
+fn finish(good: boolean) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(case good of { true -> 2; false -> 1 })
+    produces
+        pure r
+    end
+}
+
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { fd: int64, good: boolean }, me: actor_ref) -> { fd: int64, good: boolean } {
+    passed: boolean <- verify(r);
+    good: boolean <- passed and st.good;
+    fd: int64 <- case r.op == :open and r.ok of { true -> r.value; false -> st.fd };
+    _: boolean <- case r.id >= 18 of {
+        true -> finish(good);
+        false -> ask(r.id + 1, me, fd)
+    };
+    { fd: fd, good: good }
+}
+
+fn client(msg: (:io_reply, string), st: { fd: int64, good: boolean }) -> (:no_reply, { fd: int64, good: boolean }) {
+    case msg of {
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { fd: int64, good: boolean } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ fd: 0 - 1, good: true }, client, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _a: boolean <- ask(1, me, 0 - 1);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

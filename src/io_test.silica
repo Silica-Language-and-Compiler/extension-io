@@ -1,0 +1,71 @@
+// Tests for io, with no worker. `silica test src` runs it.
+module io_test;
+
+use io;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- println(concat("FAIL ", name))
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn from(kind: atom, inode: int64, size: int64, position: int64, append: boolean) -> { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } {
+    { kind: kind, dev: 1, inode: inode, size: size, position: position, append: append, terminal: false }
+}
+
+fn replies() -> boolean {
+    r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode("2:421:31:01:30:0:0:3:a\nb");
+    a: boolean <- check("decode", r.id == 42 and r.op == :read and r.ok and r.value == 3 and r.error_name == "" and io@text(r.body) == "a\nb");
+    e: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode("2:-11:21:11:01:26:ENOENT4:gone");
+    b: boolean <- check("decode error", e.id == 0 - 1 and e.op == :open and not e.ok and e.error_code == 2 and e.error_name == "ENOENT" and e.error_text == "gone" and e.body == "");
+    bad: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode("2:421:3");
+    c: boolean <- check("decode malformed", not bad.ok and bad.error_code == 0 - 1);
+    u: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } <- io@decode("1:11:01:11:06:1000016:EBADOP1:x");
+    d: boolean <- check("decode unknown op", u.op == :unknown and u.error_code == 100001);
+    a and b and c and d
+}
+
+fn descriptions() -> boolean {
+    body: string <- "1:f3:-162:773:1001:51:11:0";
+    d: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } <- io@description(body);
+    a: boolean <- check("description", d.kind == :file and d.dev == 0 - 16 and d.inode == 77 and d.size == 100 and d.position == 5 and d.append and not d.terminal);
+    b: boolean <- check("no ahead", io@ahead(body) == "");
+    c: boolean <- check("ahead", io@ahead(concat(body, "4:1:x\n")) == "1:x\n");
+    e: boolean <- check("kind", io@description("1:p1:01:01:02:-11:01:1").kind == :fifo and io@description("1:p1:01:01:02:-11:01:1").terminal);
+    a and b and c and e
+}
+
+fn same() -> boolean {
+    a: boolean <- check("same file", io@same_file(from(:file, 5, 0, 0, false), from(:file, 5, 9, 9, true)));
+    b: boolean <- check("other file", not io@same_file(from(:file, 5, 0, 0, false), from(:file, 6, 0, 0, false)));
+    c: boolean <- check("own output, >>", io@reads_own_output(from(:file, 5, 9, 0, false), from(:file, 5, 9, 0, true)));
+    d: boolean <- check("own output, empty", not io@reads_own_output(from(:file, 5, 0, 0, false), from(:file, 5, 0, 0, true)));
+    e: boolean <- check("own output, behind", not io@reads_own_output(from(:file, 5, 9, 4, false), from(:file, 5, 9, 4, false)));
+    f: boolean <- check("own output, terminal", not io@reads_own_output(from(:char_device, 5, 9, 0, false), from(:char_device, 5, 9, 0, true)));
+    a and b and c and d and e and f
+}
+
+fn names() -> boolean {
+    a: boolean <- check("stdin names", io@is_stdin_name("/dev/stdin") and io@is_stdin_name("/dev/fd/0") and io@is_stdin_name("/proc/self/fd/0"));
+    b: boolean <- check("not stdin", not io@is_stdin_name("-") and not io@is_stdin_name("/dev/fd/01"));
+    c: boolean <- check("fd_path", io@fd_path(0) == "/dev/fd/0" and io@fd_path(137) == "/dev/fd/137");
+    a and b and c
+}
+
+fn main() -> atom {
+    a: boolean <- replies();
+    b: boolean <- descriptions();
+    c: boolean <- same();
+    d: boolean <- names();
+    case a and b and c and d of {
+        true -> :ok;
+        false -> :failed
+    }
+}
