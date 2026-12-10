@@ -1,0 +1,279 @@
+// io: the client side of extension-io. It is pure Silica: it sends requests to the FFI worker
+// (dangerous_io@worker) and decodes the worker's reply once the program has re-created it.
+//
+// A reply arrives as (:io_reply, raw) with raw external-danger-touched. The receiving handler
+// re-creates it, then decodes it here:
+//
+//     rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+//
+// THE REPLY is a run of fields, each <decimal length>:<bytes>: a header of seven (id, op, tag,
+// value, error_code, error_name, error_text), then the payload of the op (SPEC.md §3).
+
+export request/6;
+export decode/1;
+export text/1;
+export description/1;
+export ahead/1;
+export same_file/2;
+export reads_own_output/2;
+export is_stdin_name/1;
+export fd_path/1;
+
+// ---- requests -------------------------------------------------------------------------------
+
+// Asks the worker, registered as :dangerous_io_worker, to run op; the reply goes to reply_to as
+// (:io_reply, raw) and carries id back. op is one of :stdin :open :read :write :copy :close
+// :describe :ask, and what a, b and text mean depends on it (SPEC.md §3.2); pass 0 and "" for
+// those it does not use. true when the request was queued.
+fn request(op: atom, reply_to: actor_ref, id: int64, a: int64, b: int64, text: string) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_dangerous_registered(:dangerous_io_worker, (:io_request, op, reply_to, id, a, b, text) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// ---- fields ---------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn is_digit(b: int64) -> boolean {
+    b >= 48 and b <= 57
+}
+
+// The decimal length at s[pos..] up to its ':', and where the bytes start; (-1, -1) when malformed.
+fn length_at(s: string, pos: int64, n: int64, acc: int64, digits: int64) -> (int64, int64) {
+    case pos >= n of {
+        true -> (0 - 1, 0 - 1);
+        false -> {
+            b: int64 <- at(s, pos);
+            case b == 58 of {
+                true -> case digits == 0 of {
+                    true -> (0 - 1, 0 - 1);
+                    false -> (acc, pos + 1)
+                };
+                false -> case is_digit(b) and digits < 18 of {
+                    true -> length_at(s, pos + 1, n, acc * 10 + (b - 48), digits + 1);
+                    false -> (0 - 1, 0 - 1)
+                }
+            }
+        }
+    }
+}
+
+// The field at pos and the position after it; ("", -1) when the field is malformed or cut short.
+fn field(s: string, pos: int64) -> (string, int64) {
+    n: int64 <- length_bytes(s);
+    case pos < 0 of {
+        true -> ("", 0 - 1);
+        false -> {
+            lp: (int64, int64) <- length_at(s, pos, n, 0, 0);
+            (len: int64, start: int64) <- lp;
+            case len < 0 or start + len > n of {
+                true -> ("", 0 - 1);
+                false -> (slice(s, start, start + len), start + len)
+            }
+        }
+    }
+}
+
+fn digits_value(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- at(s, i);
+            case is_digit(b) of {
+                true -> digits_value(s, i + 1, n, acc * 10 + (b - 48));
+                false -> acc
+            }
+        }
+    }
+}
+
+// A decimal field as int64 (an optional leading '-'); 0 for an empty field.
+fn to_int(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> 0;
+        false -> case at(s, 0) == 45 of {
+            true -> 0 - digits_value(s, 1, n, 0);
+            false -> digits_value(s, 0, n, 0)
+        }
+    }
+}
+
+// The integer field at pos and the position after it.
+fn int_field(s: string, pos: int64) -> (int64, int64) {
+    f: (string, int64) <- field(s, pos);
+    (t: string, next: int64) <- f;
+    (to_int(t), next)
+}
+
+// ---- the reply ------------------------------------------------------------------------------
+
+fn op_name(code: int64) -> atom {
+    case code of {
+        1 -> :stdin;
+        2 -> :open;
+        3 -> :read;
+        4 -> :write;
+        5 -> :copy;
+        6 -> :close;
+        7 -> :describe;
+        8 -> :ask;
+        _: int64 -> :unknown
+    }
+}
+
+fn bad_reply() -> { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } {
+    { id: 0 - 1, op: :unknown, ok: false, error_code: 0 - 1, error_name: "OTHER", error_text: "malformed reply", value: 0, body: "" }
+}
+
+// The header of a re-created reply, and its payload as body. A reply that does not decode gives
+// id -1, ok false, error_code -1.
+fn decode(raw: string) -> { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string } {
+    f1: (int64, int64) <- int_field(raw, 0);
+    (id: int64, p1: int64) <- f1;
+    f2: (int64, int64) <- int_field(raw, p1);
+    (op: int64, p2: int64) <- f2;
+    f3: (int64, int64) <- int_field(raw, p2);
+    (tag: int64, p3: int64) <- f3;
+    f4: (int64, int64) <- int_field(raw, p3);
+    (value: int64, p4: int64) <- f4;
+    f5: (int64, int64) <- int_field(raw, p4);
+    (err: int64, p5: int64) <- f5;
+    f6: (string, int64) <- field(raw, p5);
+    (err_name: string, p6: int64) <- f6;
+    f7: (string, int64) <- field(raw, p6);
+    (err_text: string, p7: int64) <- f7;
+    case p7 < 0 of {
+        true -> bad_reply();
+        false -> {
+            id: id,
+            op: op_name(op),
+            ok: tag == 0,
+            error_code: err,
+            error_name: err_name,
+            error_text: err_text,
+            value: value,
+            body: slice(raw, p7, length_bytes(raw))
+        }
+    }
+}
+
+// The one field of a :read reply (the bytes) or an :ask reply (the line).
+fn text(body: string) -> string {
+    f: (string, int64) <- field(body, 0);
+    (t: string, _next: int64) <- f;
+    t
+}
+
+// ---- descriptions ---------------------------------------------------------------------------
+
+fn kind_of(letter: string) -> atom {
+    case letter of {
+        "f" -> :file;
+        "d" -> :dir;
+        "l" -> :symlink;
+        "p" -> :fifo;
+        "s" -> :socket;
+        "c" -> :char_device;
+        "b" -> :block_device;
+        _: string -> :unknown
+    }
+}
+
+// What the descriptor of a :stdin, :open or :describe reply is.
+fn description(body: string) -> { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean } {
+    f1: (string, int64) <- field(body, 0);
+    (letter: string, p1: int64) <- f1;
+    f2: (int64, int64) <- int_field(body, p1);
+    (dev: int64, p2: int64) <- f2;
+    f3: (int64, int64) <- int_field(body, p2);
+    (inode: int64, p3: int64) <- f3;
+    f4: (int64, int64) <- int_field(body, p3);
+    (size: int64, p4: int64) <- f4;
+    f5: (int64, int64) <- int_field(body, p4);
+    (position: int64, p5: int64) <- f5;
+    f6: (int64, int64) <- int_field(body, p5);
+    (append: int64, p6: int64) <- f6;
+    f7: (int64, int64) <- int_field(body, p6);
+    (terminal: int64, _p7: int64) <- f7;
+    kind: atom <- kind_of(letter);
+    { kind: kind, dev: dev, inode: inode, size: size, position: position, append: append == 1, terminal: terminal == 1 }
+}
+
+fn skip_fields(s: string, pos: int64, n: int64) -> int64 {
+    case n == 0 or pos < 0 of {
+        true -> pos;
+        false -> {
+            f: (string, int64) <- field(s, pos);
+            (_t: string, next: int64) <- f;
+            skip_fields(s, next, n - 1)
+        }
+    }
+}
+
+// The bytes an :open reply read ahead: "" for an empty file, and when it read none.
+fn ahead(body: string) -> string {
+    f: (string, int64) <- field(body, skip_fields(body, 0, 7));
+    (t: string, _next: int64) <- f;
+    t
+}
+
+// Are a and b one file?
+fn same_file(a: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, b: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }) -> boolean {
+    a.dev == b.dev and a.inode == b.inode
+}
+
+// Would reading from `from` read back what is written to `to`? They are one regular file, and
+// from stands before the place where writes go.
+fn reads_own_output(from: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }, to: { kind: atom, dev: int64, inode: int64, size: int64, position: int64, append: boolean, terminal: boolean }) -> boolean {
+    place: int64 <- case to.append of { true -> to.size; false -> to.position };
+    to.kind == :file and same_file(from, to) and from.position >= 0 and from.position < place
+}
+
+// ---- standard input -------------------------------------------------------------------------
+
+// Is name a path to standard input? :open knows them. A program that opens paths some other
+// way must use fd_path instead, because descriptor 0 is /dev/null (SPEC.md §1.5).
+fn is_stdin_name(name: string) -> boolean {
+    name == "/dev/stdin" or name == "/dev/fd/0" or name == "/proc/self/fd/0"
+}
+
+fn digit_codes(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](48 + n % 10, acc)
+    produces
+        pure case n < 10 of {
+            true -> more;
+            false -> digit_codes(n / 10, more)
+        }
+    end
+}
+
+// A path to descriptor fd (0 or more): fd_path of the :stdin reply's value reaches the real
+// standard input from outside this extension.
+fn fd_path(fd: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- digit_codes(fd, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure concat("/dev/fd/", out)
+    end
+}

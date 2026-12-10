@@ -1,0 +1,190 @@
+// A small cat: prints files, or standard input ("-"), through extension-io.
+//
+//   silica install io
+//   silica run . -- [file ...]           a chunk at a time, through Silica
+//   silica run . -- --copy [file ...]    descriptor to descriptor, in the wrapper
+//   silica run . -- --ask question ...   asks each question and prints the answers
+//
+// It exits with status 2 (:ok), or 1 when something failed.
+module dangerous_cat;
+
+use io;
+use dangerous_io;
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn warn(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println_stderr(s)
+    produces
+        pure o
+    end
+}
+
+fn finish(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(st.status)
+    produces
+        pure st
+    end
+}
+
+fn with(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, args: List[string, mem(normal)], fd: int64, status: int64) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    { mode: st.mode, args: args, fd: fd, status: status }
+}
+
+fn rest(args: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> args;
+        [_h: string, t: List[string, mem(normal)]] -> t
+    }
+}
+
+// Starts on the first of args, or ends the program when there are none.
+fn begin(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    case st.args of {
+        []: List[string, mem(normal)] -> finish(st);
+        [h: string, _t: List[string, mem(normal)]] -> {
+            _: boolean <- case st.mode == :ask of {
+                true -> io@request(:ask, me, 0, 0, 0, concat(h, " "));
+                false -> io@request(:open, me, 0, 0, case st.mode == :copy of { true -> 0; false -> 65536 }, case h == "-" of { true -> "/dev/stdin"; false -> h })
+            };
+            st
+        }
+    }
+}
+
+fn next(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref, status: int64) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    begin(with(st, rest(st.args), 0 - 1, status), me)
+}
+
+fn more(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    _: boolean <- io@request(:read, me, 0, st.fd, 65536, "");
+    st
+}
+
+fn put(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref, chunk: string) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    _: boolean <- io@request(:write, me, 0, 1, 0, chunk);
+    st
+}
+
+fn on_open(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    opened: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } <- with(st, st.args, r.value, st.status);
+    case st.mode == :copy of {
+        true -> {
+            _: boolean <- io@request(:copy, me, 0, r.value, 1, "");
+            opened
+        };
+        false -> case io@ahead(r.body) == "" of {
+            true -> more(opened, me);
+            false -> put(opened, me, io@ahead(r.body))
+        }
+    }
+}
+
+fn close_file(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    _: boolean <- io@request(:close, me, 0, st.fd, 0, "");
+    st
+}
+
+fn failed(st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref, r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    _: atom <- warn(concat(concat(r.error_name, ": "), r.error_text));
+    next(st, me, 1)
+}
+
+fn step(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_name: string, error_text: string, value: int64, body: string }, st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }, me: actor_ref) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    case r.ok of {
+        false -> failed(st, me, r);
+        true -> case r.op of {
+            :open -> on_open(st, me, r);
+            :read -> case r.value of {
+                0 -> close_file(st, me);
+                _: int64 -> put(st, me, io@text(r.body))
+            };
+            :write -> more(st, me);
+            :copy -> close_file(st, me);
+            :ask -> {
+                _: atom <- say(case r.value of { 0 -> "(end of input)"; _: int64 -> concat("answer: ", io@text(r.body)) });
+                next(st, me, st.status)
+            };
+            _: atom -> next(st, me, st.status)
+        }
+    }
+}
+
+fn client(msg: (:io_reply, string), st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }) -> (:no_reply, { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 }) {
+    case msg of {
+        (:io_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1049600 });
+                after: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } <- case rc of {
+                    (:ok, text: string) -> step(io@decode(text), st, me);
+                    (:rejected, _why: atom) -> step(io@decode(""), st, me)
+                }
+            produces
+                pure (:no_reply, after)
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _w: atom <- println_stderr(report);
+        _e: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn dash() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- ["-"]
+    produces
+        pure xs
+    end
+}
+
+fn or_dash(args: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case args of {
+        []: List[string, mem(normal)] -> dash();
+        [_h: string, _t: List[string, mem(normal)]] -> args
+    }
+}
+
+fn first_state(args: List[string, mem(normal)]) -> { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } {
+    case args of {
+        []: List[string, mem(normal)] -> { mode: :read, args: dash(), fd: 0 - 1, status: 2 };
+        [h: string, t: List[string, mem(normal)]] -> case h of {
+            "--copy" -> { mode: :copy, args: or_dash(t), fd: 0 - 1, status: 2 };
+            "--ask" -> { mode: :ask, args: t, fd: 0 - 1, status: 2 };
+            _: string -> { mode: :read, args: args, fd: 0 - 1, status: 2 }
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        args: List[string, mem(normal)] <- program_args();
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _r: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_io@worker, :dangerous_io_worker, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        st: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } <- first_state(args);
+        me: actor_ref <- spawn(st, client, stack_policy(0, :keep_high_water), state_policy(:keep_state_area));
+        _b: { mode: atom, args: List[string, mem(normal)], fd: int64, status: int64 } <- begin(st, me);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
